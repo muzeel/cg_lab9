@@ -13,7 +13,7 @@ if str(PROJECT_DIR) not in sys.path:
     sys.path.insert(0, str(PROJECT_DIR))
 
 from lab8 import (
-    BACKGROUND, HEIGHT, WIDTH, Camera, apply_matrix, dot, edge_function,
+    BACKGROUND, HEIGHT, WIDTH, Camera, Face, apply_matrix, dot, edge_function,
     encode_frame, load_obj, mul, normalize, rasterize_triangle, rotation_matrix, sub,
 )
 
@@ -46,6 +46,20 @@ CAMERA_KEYS = {
 
 # Общая подготовка сцены и интерполяция
 
+def triangulate(mesh):
+    triangles = []
+    for face in mesh.faces:
+        for i in range(1, len(face.vertices) - 1):
+            corners = (0, i, i + 1)
+            triangles.append(Face(
+                tuple(face.vertices[j] for j in corners),
+                tuple(face.normal_indices[j] for j in corners),
+                tuple(face.uv_indices[j] for j in corners) if face.uv_indices else (),
+            ))
+    mesh.faces = triangles
+    return mesh
+
+
 def create_scene():
     models = PROJECT_DIR / "models"
     sphere = load_obj(PROJECT_DIR / "sphere.obj", (0, 0, 0), DEFAULT_COLOR, 1.65)
@@ -54,7 +68,7 @@ def create_scene():
         load_obj(PROJECT_DIR / "cube.obj", (0, 0, 0), DEFAULT_COLOR, 0.78),
         load_obj(models / "octahedron_regular.obj", (2.05, 0, 0), DEFAULT_COLOR, 1.24),
     )
-    return sphere, solids
+    return triangulate(sphere), tuple(triangulate(mesh) for mesh in solids)
 
 
 def interpolate(values, weights):
@@ -72,37 +86,14 @@ def bilinear_weights(u, v):
     return ((1 - u) * (1 - v), u * (1 - v), u * v, (1 - u) * v)
 
 
-def quad_chart(vertices):
-    a, b, c, d = vertices
-    axis_x, axis_y, diagonal = sub(b, a), sub(d, a), sub(c, a)
-    xx, xy, yy = dot(axis_x, axis_x), dot(axis_x, axis_y), dot(axis_y, axis_y)
-    dx, dy = dot(diagonal, axis_x), dot(diagonal, axis_y)
-    determinant = xx * yy - xy * xy
-    cx = (yy * dx - xy * dy) / determinant
-    cy = (xx * dy - xy * dx) / determinant
-    return ((0.0, 0.0), (1.0, 0.0), (cx, cy), (0.0, 1.0))
-
-
-def quad_weights(x, y, dx, dy):
-    b = 1 + x * dy + y * dx
-    discriminant = max(0.0, b * b - 4 * dx * dy * x * y)
-    uv = 2 * x * y / (b + math.sqrt(discriminant))
-    u = max(0.0, min(1.0, x - dx * uv))
-    v = max(0.0, min(1.0, y - dy * uv))
-    return bilinear_weights(u, v)
-
-
-def quad_fragment(shade, chart, corner):
-    bx, by = chart[corner]
-    cx, cy = chart[corner + 1]
-    dx, dy = chart[2][0] - 1, chart[2][1] - 1
-
-    def fragment(weights):
-        _, wb, wc = weights
-        x, y = wb * bx + wc * cx, wb * by + wc * cy
-        return shade(quad_weights(x, y, dx, dy))
-
-    return fragment
+def triangle_interpolate(values, weights):
+    a, b, c = values
+    wa, wb, wc = weights
+    edge_weight = wa + wb
+    if edge_weight <= 1e-10:
+        return c
+    along_edge = interpolate((a, b), (wa / edge_weight, wb / edge_weight))
+    return interpolate((along_edge, c), (edge_weight, wc))
 
 
 # Часть 1. Освещение и шейдинг Гуро — Ламберт
@@ -122,7 +113,7 @@ def gouraud_shader(positions, normals, light_position, base_color):
     ]
 
     def fragment(weights):
-        return rgb(interpolate(colors, weights))
+        return rgb(triangle_interpolate(colors, weights))
 
     return fragment
 
@@ -141,7 +132,7 @@ def toon_intensity(diffuse):
 
 def toon_shader(positions, normals, light_position, base_color):
     def fragment(weights):
-        normal = normalize(interpolate(normals, weights))
+        normal = normalize(triangle_interpolate(normals, weights))
         point = interpolate(positions, weights)
         intensity = toon_intensity(lambert(normal, point, light_position))
         return rgb(channel * intensity for channel in base_color)
@@ -192,14 +183,6 @@ def textured_shader(texcoords):
     return fragment
 
 
-def texture_triangle(shade, corner):
-    def fragment(weights):
-        wa, wb, wc = weights
-        return shade((wa, wb, wc, 0) if corner == 1 else (wa, 0, wb, wc))
-
-    return fragment
-
-
 # Общая растеризация
 
 def render_frame(meshes, camera, mode, angles, scale, translation, light_position,
@@ -215,32 +198,20 @@ def render_frame(meshes, camera, mode, angles, scale, translation, light_positio
         world_normals = [apply_matrix(rotation, normal) for normal in mesh.normals]
 
         for face in mesh.faces:
-            points = [projected[i] for i in face.vertices]
-            if any(point is None for point in points):
+            a, b, c = (projected[i] for i in face.vertices)
+            if a is None or b is None or c is None:
                 continue
-            chart = None
+            if edge_function(a, b, c[0], c[1]) <= 0:
+                continue
             if mode == TEXTURED:
                 texcoords = tuple(mesh.texcoords[i] for i in face.uv_indices)
-                shade = textured_shader(texcoords)
+                fragment = textured_shader(texcoords)
             else:
                 positions = [world[i] for i in face.vertices]
                 normals = [world_normals[i] for i in face.normal_indices]
                 make_shader = gouraud_shader if mode == GOURAUD else toon_shader
-                shade = make_shader(positions, normals, light_position, base_color)
-                if len(points) == 4:
-                    chart = quad_chart(positions)
-            a = points[0]
-
-            for corner in range(1, len(points) - 1):
-                b, c = points[corner:corner + 2]
-                if edge_function(a, b, c[0], c[1]) <= 0:
-                    continue
-                fragment = shade
-                if chart is not None:
-                    fragment = quad_fragment(shade, chart, corner)
-                elif mode == TEXTURED and len(points) == 4:
-                    fragment = texture_triangle(shade, corner)
-                rasterize_triangle(frame, zbuffer, a, b, c, None, True, fragment=fragment)
+                fragment = make_shader(positions, normals, light_position, base_color)
+            rasterize_triangle(frame, zbuffer, a, b, c, None, True, fragment=fragment)
 
     return frame
 
